@@ -33,6 +33,11 @@ class OutgoingMigration : private ProtocolClient {
   // with retry is not done here - it is owned by OnAttemptError(), the exec_st_ error handler.
   void Finish(const GenericError& error = {}) ABSL_LOCKS_EXCLUDED(state_mu_);
 
+  // Applies the "paused" flag of the cluster config. As for OOM, the target decides: a paused
+  // migration stops (C_PAUSED) only when the target refuses it, so the target didn't finish it and
+  // the slots stay on this node. Unpausing restarts the migration from the beginning.
+  void SetPaused(bool paused) ABSL_LOCKS_EXCLUDED(state_mu_);
+
   MigrationState GetState() const ABSL_LOCKS_EXCLUDED(state_mu_);
 
   const std::string& GetHostIp() const {
@@ -47,18 +52,15 @@ class OutgoingMigration : private ProtocolClient {
     return migration_info_.slot_ranges;
   }
 
-  const MigrationInfo GetMigrationInfo() const {
+  const MigrationInfo& GetMigrationInfo() const {
     return migration_info_;
   }
 
-  void ResetError() {
-    if (exec_st_.IsError()) {
-      SetLastError(exec_st_.GetError());
-      // Attempt boundary barrier: Reset() joins the in-flight OnAttemptError() handler before
-      // returning, so no teardown from the previous attempt is still running when SyncFb builds
-      // the next one, and re-arms the handler for the new attempt.
-      exec_st_.Reset([this](const GenericError& ge) { OnAttemptError(ge); });
-    }
+  // Join the previous attempt's teardown handler before building new flows.
+  GenericError ResetError() {
+    auto error = exec_st_.GetError();
+    exec_st_.Reset([this](const GenericError& ge) { OnAttemptError(ge); });
+    return error;
   }
 
   void SetLastError(dfly::GenericError err) ABSL_LOCKS_EXCLUDED(error_mu_) {
@@ -81,14 +83,14 @@ class OutgoingMigration : private ProtocolClient {
   size_t GetKeyCount() const ABSL_LOCKS_EXCLUDED(state_mu_);
 
  private:
-  MigrationState GetStateImpl() const;
-
   // SliceSlotMigration manages state and data transferring for the corresponding shard
   class SliceSlotMigration;
 
   using UniqueSliceSlotMigration = std::unique_ptr<SliceSlotMigration>;
 
+  void CloseConnections();
   void SyncFb();
+
   // return true if migration is finalized even with C_ERROR state
   bool FinalizeMigration(long attempt);
 
@@ -99,6 +101,16 @@ class OutgoingMigration : private ProtocolClient {
   void OnAttemptError(const GenericError& error) ABSL_LOCKS_EXCLUDED(state_mu_);
 
   bool ChangeState(MigrationState new_state) ABSL_LOCKS_EXCLUDED(state_mu_);
+
+  bool IsPaused() const ABSL_LOCKS_EXCLUDED(state_mu_) {
+    util::fb2::LockGuard lk(state_mu_);
+    return paused_;
+  }
+
+  // Called when the target refuses the migration because it's paused there. If it's paused here
+  // too, moves it to C_PAUSED, tears down the stopped attempt and returns true, so SyncFb exits.
+  // Only SetPaused(false) restarts it.
+  bool StopIfPaused() ABSL_LOCKS_EXCLUDED(state_mu_);
 
   void OnAllShards(std::function<void(UniqueSliceSlotMigration&)>);
 
@@ -116,6 +128,9 @@ class OutgoingMigration : private ProtocolClient {
 
   mutable util::fb2::Mutex state_mu_;
   MigrationState state_ ABSL_GUARDED_BY(state_mu_) = MigrationState::C_CONNECTING;
+
+  // The "paused" flag of the config, see StopIfPaused().
+  bool paused_ ABSL_GUARDED_BY(state_mu_);  // initialized from migration_info_
 
   boost::intrusive_ptr<Transaction> tx_;
 

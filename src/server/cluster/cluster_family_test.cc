@@ -1913,12 +1913,78 @@ TEST_F(ClusterFamilyTest, MigrationFlowMatchesNoClientType) {
   EXPECT_TRUE(
       pp_->at(0)->Await([&] { return GetConnection("flow")->cntx()->slot_migration_conn; }));
 
-  // A new INIT stops the flow.
+  // A new INIT must wait for the sleeping reader even when the ACK timeout expires first.
+  absl::FlagSaver flag_saver;
+  SetTestFlag("migration_finalization_timeout_ms", "1");
   EXPECT_EQ(Run({"DFLYMIGRATE", "INIT", "src", "1", "0", "16383"}), "OK");
   flow.Join();
   for (string_view type : {"normal", "pubsub", "replica"})
     EXPECT_THAT(Run("flow", {"CLIENT", "KILL", "TYPE", type, "SKIPME", "no"}), IntArg(0)) << type;
   EXPECT_THAT(Run("flow", {"CLIENT", "KILL", "SKIPME", "no"}), IntArg(1));
+}
+
+// A paused incoming migration that isn't finished refuses the migration commands, so the source
+// can't finish it while it's paused. Removing the migration flushes only the slots that the new
+// config doesn't give to this node, even if this node doesn't own them yet: an ACK finishes the
+// migration before it applies the slots to the current config.
+TEST_F(ClusterFamilyTest, PausedIncomingMigration) {
+  constexpr string_view kConfig = R"json([
+    {"slot_ranges": [{"start": 0, "end": 16383}], "replicas": [],
+     "master": {"id": "src", "ip": "10.0.0.1", "port": 7000},
+     "migrations": [{"slot_ranges": [{"start": 0, "end": 16383}], "node_id": "$0",
+                     "ip": "10.0.0.2", "port": 7001, "paused": $1}]},
+    {"slot_ranges": [], "replicas": [], "master": {"id": "$0", "ip": "10.0.0.2", "port": 7001}}
+  ])json";
+  constexpr string_view kClosingConfig = R"json([
+    {"slot_ranges": [{"start": 8192, "end": 16383}], "replicas": [],
+     "master": {"id": "src", "ip": "10.0.0.1", "port": 7000}},
+    {"slot_ranges": [{"start": 0, "end": 8191}], "replicas": [],
+     "master": {"id": "$0", "ip": "10.0.0.2", "port": 7001}}
+  ])json";
+  auto set_paused = [&](bool paused) {
+    return RunPrivileged({"DFLYCLUSTER", "CONFIG", absl::Substitute(kConfig, GetMyId(), paused)});
+  };
+  auto expect_state = [&](string_view state) {
+    EXPECT_THAT(RunPrivileged({"DFLYCLUSTER", "SLOT-MIGRATION-STATUS"}),
+                RespElementsAre(RespElementsAre("in", "src", state, _, _, _)));
+  };
+
+  ASSERT_EQ(set_paused(false), "OK");
+  ASSERT_EQ(Run({"DFLYMIGRATE", "INIT", "src", "1", "0", "16383"}), "OK");
+  expect_state("SYNC");
+
+  ASSERT_EQ(Run({"DEBUG", "POPULATE", "10", "partial", "4"}), "OK");
+  ASSERT_EQ(set_paused(true), "OK");
+  expect_state("PAUSED");
+  EXPECT_THAT(Run({"DFLYMIGRATE", "ACK", "src", "1"}), ErrArg("MIGRATION_PAUSED"));
+  EXPECT_THAT(Run({"DFLYMIGRATE", "FLOW", "src", "0"}), ErrArg("MIGRATION_PAUSED"));
+  EXPECT_THAT(Run({"DFLYMIGRATE", "INIT", "src", "1", "0", "16383"}), ErrArg("MIGRATION_PAUSED"));
+  expect_state("PAUSED");
+
+  // INIT must leave partially migrated keys in place until the migration resumes.
+  EXPECT_EQ(CheckedInt({"DBSIZE"}), 10);
+
+  // Resuming lets the source restart the migration, which flushes the data received so far.
+  ASSERT_EQ(set_paused(false), "OK");
+  expect_state("SYNC");
+
+  // The pause stopped the attempt, so a stale ACK can't finish it, even though the stopped flow
+  // released the barrier and, never started, matches attempt -1.
+  EXPECT_THAT(Run({"DFLYMIGRATE", "ACK", "src", "-1"}), ErrArg("Join timeout happened"));
+  expect_state("SYNC");
+  EXPECT_EQ(Run({"DFLYMIGRATE", "INIT", "src", "1", "0", "16383"}), "OK");
+  expect_state("SYNC");
+  ExpectConditionWithinTimeout([&] { return CheckedInt({"DBSIZE"}) == 0; });
+
+  ASSERT_EQ(Run({"DEBUG", "POPULATE", "50", "kept", "4", "SLOTS", "0", "8191"}), "OK");
+  ASSERT_EQ(Run({"DEBUG", "POPULATE", "50", "flushed", "4", "SLOTS", "8192", "16383"}), "OK");
+  ASSERT_EQ(RunPrivileged({"DFLYCLUSTER", "CONFIG", absl::Substitute(kClosingConfig, GetMyId())}),
+            "OK");
+  ExpectConditionWithinTimeout([&] { return CheckedInt({"DBSIZE"}) == 50; });
+
+  // A flush of the assigned slots would have finished by now.
+  util::ThisFiber::SleepFor(50ms);
+  EXPECT_EQ(CheckedInt({"DBSIZE"}), 50);
 }
 
 static uint16_t RedisCrc16(string_view data) {

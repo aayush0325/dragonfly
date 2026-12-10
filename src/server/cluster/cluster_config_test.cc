@@ -8,6 +8,7 @@
 
 #include <jsoncons/json.hpp>
 
+#include "absl/strings/substitute.h"
 #include "base/gtest.h"
 #include "base/logging.h"
 #include "server/test_utils.h"
@@ -496,29 +497,29 @@ TEST_F(ClusterConfigTest, ConfigSetMigrations) {
 
   auto config1 = ClusterConfig::CreateFromConfig("id0", config_str);
   EXPECT_EQ(
-      config1->GetNewOutgoingMigrations(nullptr),
+      config1->GetOutgoingMigrations(),
       (std::vector<MigrationInfo>{{.slot_ranges = SlotRanges({{7000, 8000}}),
                                    .node_info = {.id = "id1", .ip = "127.0.0.1", .port = 9001}}}));
 
   EXPECT_TRUE(config1->GetFinishedOutgoingMigrations(nullptr).empty());
-  EXPECT_TRUE(config1->GetNewIncomingMigrations(nullptr).empty());
+  EXPECT_TRUE(config1->GetIncomingMigrations().empty());
   EXPECT_TRUE(config1->GetFinishedIncomingMigrations(nullptr).empty());
 
   auto config2 = ClusterConfig::CreateFromConfig("id1", config_str);
   EXPECT_EQ(
-      config2->GetNewIncomingMigrations(nullptr),
+      config2->GetIncomingMigrations(),
       (std::vector<MigrationInfo>{{.slot_ranges = SlotRanges({{7000, 8000}}),
                                    .node_info = {.id = "id0", .ip = "127.0.0.1", .port = 9001}}}));
 
   EXPECT_TRUE(config2->GetFinishedOutgoingMigrations(nullptr).empty());
-  EXPECT_TRUE(config2->GetNewOutgoingMigrations(nullptr).empty());
+  EXPECT_TRUE(config2->GetOutgoingMigrations().empty());
   EXPECT_TRUE(config2->GetFinishedIncomingMigrations(nullptr).empty());
 
   auto config3 = ClusterConfig::CreateFromConfig("id2", config_str);
   EXPECT_TRUE(config3->GetFinishedOutgoingMigrations(nullptr).empty());
-  EXPECT_TRUE(config3->GetNewIncomingMigrations(nullptr).empty());
+  EXPECT_TRUE(config3->GetIncomingMigrations().empty());
   EXPECT_TRUE(config3->GetFinishedIncomingMigrations(nullptr).empty());
-  EXPECT_TRUE(config3->GetNewOutgoingMigrations(nullptr).empty());
+  EXPECT_TRUE(config3->GetOutgoingMigrations().empty());
 
   const auto* config_str2 = R"json(
   [
@@ -541,17 +542,47 @@ TEST_F(ClusterConfigTest, ConfigSetMigrations) {
       config4->GetFinishedOutgoingMigrations(config1),
       (std::vector<MigrationInfo>{{.slot_ranges = SlotRanges({{7000, 8000}}),
                                    .node_info = {.id = "id1", .ip = "127.0.0.1", .port = 9001}}}));
-  EXPECT_TRUE(config4->GetNewIncomingMigrations(config1).empty());
+  EXPECT_TRUE(config4->GetIncomingMigrations().empty());
   EXPECT_TRUE(config4->GetFinishedIncomingMigrations(config1).empty());
-  EXPECT_TRUE(config4->GetNewOutgoingMigrations(config1).empty());
+  EXPECT_TRUE(config4->GetOutgoingMigrations().empty());
 
   EXPECT_EQ(
       config5->GetFinishedIncomingMigrations(config2),
       (std::vector<MigrationInfo>{{.slot_ranges = SlotRanges({{7000, 8000}}),
                                    .node_info = {.id = "id0", .ip = "127.0.0.1", .port = 9001}}}));
-  EXPECT_TRUE(config5->GetNewIncomingMigrations(config2).empty());
+  EXPECT_TRUE(config5->GetIncomingMigrations().empty());
   EXPECT_TRUE(config5->GetFinishedOutgoingMigrations(config2).empty());
-  EXPECT_TRUE(config5->GetNewOutgoingMigrations(config2).empty());
+  EXPECT_TRUE(config5->GetOutgoingMigrations().empty());
+}
+
+TEST_F(ClusterConfigTest, ConfigPausedMigrations) {
+  constexpr string_view kConfig = R"json([
+    {"slot_ranges": [{"start": 0, "end": 8000}], "replicas": [],
+     "master": {"id": "id0", "ip": "localhost", "port": 3000},
+     "migrations": [{"slot_ranges": [{"start": 7000, "end": 8000}], "node_id": "id1",
+                     "ip": "127.0.0.1", "port": 9001 $0}]},
+    {"slot_ranges": [{"start": 8001, "end": 16383}], "replicas": [],
+     "master": {"id": "id1", "ip": "localhost", "port": 3001}}
+  ])json";
+  auto create = [&](string_view paused_field) {
+    return ClusterConfig::CreateFromConfig("id0", absl::Substitute(kConfig, paused_field));
+  };
+
+  // The flag is optional, so configs without it keep migrations running.
+  auto running = create("");
+  ASSERT_TRUE(running);
+  EXPECT_FALSE(running->GetOutgoingMigrations().at(0).paused);
+  EXPECT_EQ(create(R"(, "paused": false)")->GetConfig(), running->GetConfig());
+  EXPECT_EQ(create(R"(, "paused": null)")->GetConfig(), running->GetConfig());
+  EXPECT_EQ(create(R"(, "paused": "true")"), nullptr);
+
+  // Pausing changes the config but neither starts nor removes a migration.
+  auto paused = create(R"(, "paused": true)");
+  ASSERT_TRUE(paused);
+  EXPECT_TRUE(paused->GetOutgoingMigrations().at(0).paused);
+  EXPECT_NE(paused->GetConfig(), running->GetConfig());
+  EXPECT_TRUE(running->GetFinishedOutgoingMigrations(paused).empty());
+  EXPECT_TRUE(paused->GetFinishedOutgoingMigrations(running).empty());
 }
 
 TEST_F(ClusterConfigTest, InvalidConfigMigrationsWithoutIP) {

@@ -53,17 +53,17 @@ class ClusterConfig {
 
   const SlotSet& GetOwnedSlots() const;
 
-  std::vector<MigrationInfo> GetNewOutgoingMigrations(
-      const std::shared_ptr<ClusterConfig>& prev) const;
-  std::vector<MigrationInfo> GetNewIncomingMigrations(
-      const std::shared_ptr<ClusterConfig>& prev) const;
   std::vector<MigrationInfo> GetFinishedOutgoingMigrations(
       const std::shared_ptr<ClusterConfig>& prev) const;
   std::vector<MigrationInfo> GetFinishedIncomingMigrations(
       const std::shared_ptr<ClusterConfig>& prev) const;
 
-  std::vector<MigrationInfo> GetIncomingMigrations() const {
+  const std::vector<MigrationInfo>& GetIncomingMigrations() const {
     return my_incoming_migrations_;
+  }
+
+  const std::vector<MigrationInfo>& GetOutgoingMigrations() const {
+    return my_outgoing_migrations_;
   }
 
   // Returns a thread-local pointer.

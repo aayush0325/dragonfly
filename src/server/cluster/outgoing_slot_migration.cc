@@ -161,6 +161,7 @@ OutgoingMigration::OutgoingMigration(MigrationInfo info, ClusterFamily* cf, Serv
       slot_migrations_(shard_set->size()),
       server_family_(sf),
       cf_(cf),
+      paused_(migration_info_.paused),
       tx_(new Transaction{sf->service().FindCmd("DFLYCLUSTER")}) {
   tx_->InitByArgs(&namespaces->GetDefaultNamespace(), 0, {});
 }
@@ -169,8 +170,11 @@ OutgoingMigration::~OutgoingMigration() {
   main_sync_fb_.JoinIfNeeded();
 
   exec_st_.JoinErrorHandler();
-  // Destroy each flow in its dedicated thread, because we could be the last
-  // owner of the db tables
+  CloseConnections();
+}
+
+void OutgoingMigration::CloseConnections() {
+  // A flow may be the last owner of its shard's DB tables.
   OnAllShards([](auto& migration) {
     if (migration) {
       migration->Cancel();
@@ -240,6 +244,43 @@ void OutgoingMigration::Finish(const GenericError& error) {
   ShutdownSocket();
 }
 
+void OutgoingMigration::SetPaused(bool paused) {
+  {
+    util::fb2::LockGuard lk(state_mu_);
+    paused_ = paused;
+
+    // SyncFb exited because of the pause, so resuming starts a new one.
+    if (paused || state_ != MigrationState::C_PAUSED) {
+      return;
+    }
+    state_ = MigrationState::C_CONNECTING;
+  }
+
+  LOG(INFO) << "Resuming outgoing migration for " << cf_->MyID() << ": "
+            << migration_info_.node_info.id << " of slots "
+            << migration_info_.slot_ranges.ToString();
+
+  // The new SyncFb re-arms exec_st_, so the error of the stopped attempt isn't recorded.
+  main_sync_fb_.JoinIfNeeded();
+  main_sync_fb_ = fb2::Fiber("outgoing_migration", &OutgoingMigration::SyncFb, this);
+}
+
+bool OutgoingMigration::StopIfPaused() {
+  {
+    util::fb2::LockGuard lk(state_mu_);
+    if (!paused_ || state_ == MigrationState::C_FINISHED) {
+      return false;
+    }
+    state_ = MigrationState::C_PAUSED;
+  }
+
+  LOG(INFO) << "Outgoing migration for " << cf_->MyID() << ": " << migration_info_.node_info.id
+            << " is paused";
+
+  CloseConnections();
+  return true;
+}
+
 void OutgoingMigration::OnAttemptError(const GenericError& error) {
   LOG(WARNING) << "Outgoing migration attempt error for " << cf_->MyID() << ": "
                << migration_info_.node_info.id << ": " << error.Format();
@@ -247,9 +288,10 @@ void OutgoingMigration::OnAttemptError(const GenericError& error) {
   {
     // Check-and-write in one critical section: never downgrade a terminal state. If Finish()
     // won the race, the migration is over and there is nothing to tear down that Finish()'s own
-    // cancel does not already cover.
+    // cancel does not already cover. Likewise for C_PAUSED and StopIfPaused().
     util::fb2::LockGuard lk(state_mu_);
-    if (state_ == MigrationState::C_FINISHED || state_ == MigrationState::C_FATAL) {
+    if (state_ == MigrationState::C_FINISHED || state_ == MigrationState::C_FATAL ||
+        state_ == MigrationState::C_PAUSED) {
       return;
     }
     state_ = MigrationState::C_ERROR;
@@ -282,20 +324,27 @@ void OutgoingMigration::SyncFb() {
   // exactly once per attempt; ResetError() joins it and re-arms at every attempt boundary.
   exec_st_.Reset([this](const GenericError& ge) { OnAttemptError(ge); });
 
-  // we retry starting migration until "cancel" is happened
-  while (GetState() != MigrationState::C_FINISHED) {
-    if (!ChangeState(MigrationState::C_CONNECTING)) {
-      break;
-    }
+  // A broken flow may be the first indication that the target paused. Only the next INIT
+  // can confirm that, so keep the error until its reply arrives.
+  bool check_pause = false;
 
+  while (ChangeState(MigrationState::C_CONNECTING)) {
+    GenericError pending_error;
     if (exec_st_.IsError()) {
-      ResetError();
-      ThisFiber::SleepFor(500ms);  // wait some time before next retry
+      ThisFiber::SleepFor(500ms);
+      auto error = ResetError();
+      if (check_pause && IsPaused()) {
+        pending_error = std::move(error);
+      } else {
+        SetLastError(std::move(error));
+      }
     }
+    check_pause = false;
 
     VLOG(1) << "Connecting to target node";
     auto timeout = absl::GetFlag(FLAGS_slot_migration_connection_timeout_ms) * 1ms;
     if (auto ec = ConnectAndAuth(timeout, &exec_st_); ec) {
+      SetLastError(std::move(pending_error));
       LOG(WARNING) << "Can't connect to target node " << server().Description()
                    << " for migration: " << ec.message() << ", socket state: " + SockInfo();
       exec_st_.ReportError(GenericError(ec, "Couldn't connect to source."));
@@ -310,6 +359,12 @@ void OutgoingMigration::SyncFb() {
     }
 
     auto reply = SendCommandAndTakeReply(cmd);
+    check_pause = reply && IsSimpleError(*reply, kMigrationPaused);
+    if (check_pause && StopIfPaused()) {
+      break;
+    }
+    SetLastError(std::move(pending_error));
+
     if (!reply) {
       LOG(WARNING) << "Could not send INIT command to " << server().Description()
                    << " for migration: " << reply.error().message()
@@ -342,6 +397,7 @@ void OutgoingMigration::SyncFb() {
       continue;
     }
 
+    check_pause = true;
     OnAllShards([this](auto& migration) {
       // A flow may still be registered if its teardown raced this retry loop (e.g. Finish()
       // terminating the migration concurrently). Cancel it here, sequenced before its
@@ -497,6 +553,12 @@ bool OutgoingMigration::FinalizeMigration(long attempt) {
     if (IsSimpleError(*reply, kIncomingMigrationOOM)) {
       exec_st_.ReportError(GenericError(std::make_error_code(errc::not_enough_memory),
                                         std::string(kIncomingMigrationOOM)));
+      return false;
+    }
+
+    // The target refuses to finish a paused migration, so the next INIT pauses it here too.
+    if (IsSimpleError(*reply, kMigrationPaused)) {
+      exec_st_.ReportError(GenericError(std::string(kMigrationPaused)));
       return false;
     }
 
